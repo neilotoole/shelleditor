@@ -102,20 +102,24 @@ func (e Editor) args(path string) []string {
 	args := make([]string, len(e.Args))
 	copy(args, e.Args)
 	if e.Shell {
-		// The shell flag precedes the command string: "/C" for cmd.exe,
-		// "-c" for POSIX shells.
-		isCmd := len(args) >= 2 && strings.EqualFold(args[len(args)-2], "/C")
-		args[len(args)-1] += " " + shellQuote(path, isCmd)
+		args[len(args)-1] += " " + shellQuote(path, isCmdShell(args))
 	} else {
 		args = append(args, path)
 	}
 	return args
 }
 
+// isCmdShell reports whether args run a command via cmd.exe. The shell flag
+// precedes the command string: "/C" for cmd.exe, "-c" for POSIX shells.
+func isCmdShell(args []string) bool {
+	return len(args) >= 2 && strings.EqualFold(args[len(args)-2], "/C")
+}
+
 // shellQuote quotes path so that the shell passes it to the editor as a
 // single literal argument. For cmd.exe, which has no escape mechanism
 // inside double quotes, the path is double-quoted (Windows paths cannot
-// contain a double quote). For POSIX shells, the path is single-quoted,
+// contain a double quote). cmd.exe still expands %VAR% in the path. For
+// POSIX shells, the path is single-quoted,
 // and each single quote in it is replaced by:
 //
 //	'\''
@@ -151,6 +155,9 @@ func (e Editor) Launch(path string) error {
 	}
 	args := e.args(abs)
 	cmd := exec.Command(args[0], args[1:]...)
+	if e.Shell {
+		setShellCmdLine(cmd, args)
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin

@@ -21,10 +21,10 @@ go get -u github.com/neilotoole/shelleditor
 
 - `NewDefaultEditor` uses the first of the given environment variables
   (default `EDITOR`) that is set to a non-blank value. If none is, it uses
-  `vi`, or `notepad` on Windows. A value with no whitespace, or with whitespace but
-  no quotes or backslashes, is split on whitespace and run directly.
-  Otherwise, as with `git`, the value is run via `/bin/sh -c`, or `cmd /C`
-  on Windows, with the file path quoted for that shell.
+  `vi`, or `notepad` on Windows. A value with no whitespace, or with
+  whitespace but no quotes or backslashes, is split on whitespace and run
+  directly. Otherwise, as with `git`, the value is run via `/bin/sh -c`, or
+  `cmd /C` on Windows, with the file path quoted for that shell.
 - `Launch` saves the terminal state before the editor starts, and restores
   it after the editor exits.
 - While the editor runs, `Launch` leaves `SIGINT` and `SIGQUIT` to the
