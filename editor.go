@@ -26,8 +26,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"github.com/neilotoole/shelleditor/logging"
 )
 
 const (
@@ -198,7 +196,8 @@ func platformize(linux, windows string) string {
 	return linux
 }
 
-// SetLogger sets the logger to use. Generally you can ignore this.
-func SetLogger(logger *slog.Logger) {
-	logging.DefaultLogger = logger
-}
+// SetLogger sets the logger to use.
+//
+// Deprecated: shelleditor does not log anything, so SetLogger has no
+// effect. It will be removed in a future release.
+func SetLogger(*slog.Logger) {}
