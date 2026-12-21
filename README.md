@@ -17,6 +17,8 @@ go get -u github.com/neilotoole/shelleditor
 
 `shelleditor` requires Go 1.21 or later.
 
+See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
+
 ## Behavior
 
 - `NewDefaultEditor` uses the first of the given environment variables
