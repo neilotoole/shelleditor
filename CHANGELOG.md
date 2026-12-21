@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
-## Unreleased
+## [v0.5.0] - 2026-12-21
 
 This release fixes several bugs in how `Launch` runs the editor, and handles signals so that the caller's cleanup runs. It includes breaking changes (☢️), mostly to errors and signal handling. The minimum Go version is still 1.21.
 
@@ -84,3 +84,4 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 [v0.3.2]: https://github.com/neilotoole/shelleditor/compare/v0.3.1...v0.3.2
 [v0.4.0]: https://github.com/neilotoole/shelleditor/compare/v0.3.2...v0.4.0
 [v0.4.1]: https://github.com/neilotoole/shelleditor/compare/v0.4.0...v0.4.1
+[v0.5.0]: https://github.com/neilotoole/shelleditor/compare/v0.4.1...v0.5.0
