@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log/slog"
 	"os"
 
 	"github.com/neilotoole/shelleditor"
@@ -13,10 +12,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Usage: shelleditor PATH")
 		os.Exit(1)
 	}
-
-	// Set logger... you can usually ignore this. When not
-	// set, log output is discarded.
-	shelleditor.SetLogger(slog.Default())
 
 	ed := shelleditor.NewDefaultEditor("EDITOR")
 	if err := ed.Launch(os.Args[1]); err != nil {

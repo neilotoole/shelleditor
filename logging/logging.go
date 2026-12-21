@@ -1,3 +1,7 @@
+// Package logging holds the logger set by shelleditor.SetLogger.
+//
+// Deprecated: shelleditor does not log anything, so this package is
+// unused. It will be removed in a future release.
 package logging
 
 import (

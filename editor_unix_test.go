@@ -1,0 +1,203 @@
+//go:build !windows
+
+package shelleditor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestArgs_PosixShellPassesPathLiterally(t *testing.T) {
+	// The path contains characters that the shell would expand or
+	// interpret if the path were not quoted correctly.
+	path := "/tmp/a b/$HOME/`echo pwned`/it's \"quoted\"\\.txt"
+	ed := Editor{Args: []string{"sh", "-c", "printf %s"}, Shell: true}
+
+	args := ed.args(path)
+	out, err := exec.Command(args[0], args[1:]...).Output()
+	if err != nil {
+		t.Fatalf("run %q: %v", args, err)
+	}
+
+	if string(out) != path {
+		t.Fatalf("shell saw path %q, want %q", out, path)
+	}
+}
+
+func TestLaunch_EditorExitStatusIsWrapped(t *testing.T) {
+	// The path is appended as an extra arg, which sh -c assigns to $0.
+	ed := Editor{Args: []string{"sh", "-c", "exit 3"}}
+
+	err := ed.Launch("file.txt")
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("got err %v, want one wrapping *exec.ExitError", err)
+	}
+	if exitErr.ExitCode() != 3 {
+		t.Fatalf("exit code: got %d, want 3", exitErr.ExitCode())
+	}
+}
+
+func TestLaunchTempFile_ReturnsEditedContent(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ed := Editor{Args: []string{"sh", "-c", `printf edited > "$0"`}}
+
+	got, path, err := ed.LaunchTempFile("shelleditor-test", ".txt", strings.NewReader("original"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(got) != "edited" {
+		t.Fatalf("content: got %q, want %q", got, "edited")
+	}
+	if path == "" {
+		t.Fatalf("path: got empty, want temp file path")
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+func TestLaunchTempFile_WriteFailureRemovesFileAndReturnsNoPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	ed := Editor{Args: []string{"true"}}
+
+	_, path, err := ed.LaunchTempFile("shelleditor-test", ".txt", errReader{})
+
+	if err == nil {
+		t.Fatal("got nil err, want read error")
+	}
+	if path != "" {
+		t.Fatalf("path: got %q, want empty because the file was removed", path)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("temp dir not empty: %v", entries)
+	}
+}
+
+// The signal tests run the scenario in a child copy of the test binary,
+// because the old behavior was to terminate the process, which would
+// otherwise take the whole test run down with it.
+
+const helperEnv = "SHELLEDITOR_SIGNAL_HELPER"
+
+func TestLaunch_SIGTERMIsForwardedToEditorAndLaunchReturns(t *testing.T) {
+	out := runSignalHelper(t, "TestLaunch_SIGTERMIsForwardedToEditorAndLaunchReturns", func() error {
+		err := launchAndSignal(syscall.SIGTERM, "exec sleep 30")
+
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return fmt.Errorf("got err %v, want *exec.ExitError", err)
+		}
+		ws, ok := exitErr.Sys().(syscall.WaitStatus)
+		if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+			return fmt.Errorf("editor did not die from SIGTERM: %v", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestLaunch_SIGTERMIsReportedWhenEditorExitsZero(t *testing.T) {
+	out := runSignalHelper(t, "TestLaunch_SIGTERMIsReportedWhenEditorExitsZero", func() error {
+		// The editor handles SIGTERM by exiting 0. Launch must still
+		// report the signal, so the caller does not use the content.
+		err := launchAndSignal(syscall.SIGTERM, "trap 'exit 0' TERM; while :; do sleep 0.1; done")
+		if err == nil {
+			return errors.New("got nil err, want one reporting SIGTERM")
+		}
+		if !strings.Contains(err.Error(), syscall.SIGTERM.String()) {
+			return fmt.Errorf("err does not mention the signal: %v", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestLaunch_SIGINTDoesNotAbortLaunch(t *testing.T) {
+	out := runSignalHelper(t, "TestLaunch_SIGINTDoesNotAbortLaunch", func() error {
+		// SIGINT goes only to this process, not the editor, so the editor
+		// runs to completion and Launch reports success.
+		return launchAndSignal(syscall.SIGINT, "sleep 1")
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+// launchAndSignal launches an editor that runs script, waits until the
+// editor has started, then sends sig to the current process.
+func launchAndSignal(sig syscall.Signal, script string) error {
+	dir, err := os.MkdirTemp("", "shelleditor-sig")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "file.txt")
+	started := path + ".started"
+
+	ed := Editor{Args: []string{"sh", "-c", `touch "$0.started"; ` + script}}
+
+	go func() {
+		for {
+			if _, err := os.Stat(started); err == nil {
+				_ = syscall.Kill(os.Getpid(), sig)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	return ed.Launch(path)
+}
+
+// runSignalHelper runs fn in a child process (re-executing the named
+// test), and returns a description of any failure, or empty on success.
+func runSignalHelper(t *testing.T, testName string, fn func() error) string {
+	t.Helper()
+	if os.Getenv(helperEnv) == testName {
+		if err := fn(); err != nil {
+			fmt.Fprintln(os.Stderr, "HELPER FAILED:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stderr, "HELPER OK")
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+testName+"$")
+	cmd.Env = append(os.Environ(), helperEnv+"="+testName)
+	cmd.Stdin = nil
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	cmd.Stdout = io.Discard
+	// If the helper dies, an orphaned editor may hold stderr open.
+	cmd.WaitDelay = 2 * time.Second
+	err := cmd.Run()
+
+	if ctx.Err() != nil {
+		return "helper timed out: Launch did not return after the signal"
+	}
+	if err != nil || !strings.Contains(stderr.String(), "HELPER OK") {
+		return fmt.Sprintf("helper failed (%v): %s", err, stderr.String())
+	}
+	return ""
+}
