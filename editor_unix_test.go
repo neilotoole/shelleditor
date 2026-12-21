@@ -113,6 +113,24 @@ func TestLaunch_SIGTERMIsForwardedToEditorAndLaunchReturns(t *testing.T) {
 	}
 }
 
+func TestLaunch_SIGTERMIsReportedWhenEditorExitsZero(t *testing.T) {
+	out := runSignalHelper(t, "TestLaunch_SIGTERMIsReportedWhenEditorExitsZero", func() error {
+		// The editor handles SIGTERM by exiting 0. Launch must still
+		// report the signal, so the caller does not use the content.
+		err := launchAndSignal(syscall.SIGTERM, "trap 'exit 0' TERM; while :; do sleep 0.1; done")
+		if err == nil {
+			return errors.New("got nil err, want one reporting SIGTERM")
+		}
+		if !strings.Contains(err.Error(), syscall.SIGTERM.String()) {
+			return fmt.Errorf("err does not mention the signal: %v", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
 func TestLaunch_SIGINTDoesNotAbortLaunch(t *testing.T) {
 	out := runSignalHelper(t, "TestLaunch_SIGINTDoesNotAbortLaunch", func() error {
 		// SIGINT goes only to this process, not the editor, so the editor

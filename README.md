@@ -21,14 +21,19 @@ go get -u github.com/neilotoole/shelleditor
 
 - `NewDefaultEditor` uses the first of the given environment variables
   (default `EDITOR`) that is set to a non-blank value. If none is, it uses
-  `vi`, or `notepad` on Windows. If the value contains quotes or
-  backslashes, the editor is run via the user's shell (`$SHELL -c`, or
-  `cmd /C` on Windows).
+  `vi`, or `notepad` on Windows. A value with no whitespace, or with whitespace but
+  no quotes or backslashes, is split on whitespace and run directly.
+  Otherwise, as with `git`, the value is run via `/bin/sh -c`, or `cmd /C`
+  on Windows, with the file path quoted for that shell.
 - `Launch` saves the terminal state before the editor starts, and restores
   it after the editor exits.
 - While the editor runs, `Launch` leaves `SIGINT` and `SIGQUIT` to the
-  editor (as `git` does), and forwards `SIGTERM` and `SIGHUP` to it. Either
-  way, `Launch` returns once the editor exits, so your cleanup code runs.
+  editor, as `git` does: when they come from the terminal, the editor
+  receives them too. A `SIGINT` sent only to your program does not stop the
+  editor. `SIGTERM` and `SIGHUP` are forwarded to the editor, and `Launch`
+  returns an error reporting the signal, even if the editor exits
+  successfully. Either way, `Launch` returns once the editor exits, so your
+  cleanup code runs.
 - Errors returned by `Launch` wrap the underlying error, so you can use
   `errors.Is(err, exec.ErrNotFound)`, or `errors.As` with `*exec.ExitError`
   to get the editor's exit code.

@@ -2,9 +2,11 @@ package shelleditor
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/moby/term"
@@ -38,19 +40,25 @@ func runEditor(cmd *exec.Cmd) error {
 			sigs = append(sigs, sig)
 		}
 	}
+	// The buffer holds a signal that arrives between the editor exiting
+	// and signal.Stop, so it is still reported.
 	sigCh := make(chan os.Signal, 1)
 	if len(sigs) > 0 {
 		signal.Notify(sigCh, sigs...)
-		defer signal.Stop(sigCh)
 	}
 
 	if err = cmd.Start(); err != nil {
+		signal.Stop(sigCh)
 		return err
 	}
 
+	// received is the first forwarded signal. Only the goroutine writes it
+	// until it exits.
+	var received os.Signal
 	done := make(chan struct{})
-	defer close(done)
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		for {
 			select {
 			case <-done:
@@ -59,16 +67,44 @@ func runEditor(cmd *exec.Cmd) error {
 				if !isForwarded(sig) {
 					continue
 				}
-				err := cmd.Process.Signal(sig)
-				if err != nil && !errors.Is(err, os.ErrProcessDone) {
-					// Windows supports only Kill.
-					_ = cmd.Process.Kill()
+				if received == nil {
+					received = sig
 				}
+				forwardSignal(cmd.Process, sig)
 			}
 		}
 	}()
 
-	return cmd.Wait()
+	err = cmd.Wait()
+	signal.Stop(sigCh)
+	close(done)
+	<-exited
+	select {
+	case sig := <-sigCh:
+		if isForwarded(sig) && received == nil {
+			received = sig
+		}
+	default:
+	}
+
+	if received != nil {
+		// The editor may have exited successfully in response to the
+		// signal, so report the signal: the edit may be incomplete.
+		if err != nil {
+			return fmt.Errorf("received %v while the editor was running: %w", received, err)
+		}
+		return fmt.Errorf("received %v while the editor was running", received)
+	}
+	return err
+}
+
+// forwardSignal sends sig to p. Windows supports only Kill, so there, if
+// sending sig fails, forwardSignal kills p.
+func forwardSignal(p *os.Process, sig os.Signal) {
+	err := p.Signal(sig)
+	if err != nil && runtime.GOOS == "windows" && !errors.Is(err, os.ErrProcessDone) {
+		_ = p.Kill()
+	}
 }
 
 // saveTerminalState saves the state of the terminal on stdin or, if stdin

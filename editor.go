@@ -34,7 +34,7 @@ const (
 	// with the given file type. If we can't because of the need of
 	// blocking, use a script with 'ftype' and 'assoc' to detect it.
 	defaultEditor = "vi"
-	defaultShell  = "/bin/bash"
+	defaultShell  = "/bin/sh"
 	windowsEditor = "notepad"
 	windowsShell  = "cmd"
 )
@@ -49,7 +49,7 @@ type Editor struct {
 // locate the editor program, looking at EDITOR environment variable to find
 // the proper command line. If the provided editor has no spaces, or no quotes,
 // it is treated as a bare command to be loaded. Otherwise, the string will
-// be passed to the user's shell for execution.
+// be passed to the shell for execution: /bin/sh, or cmd on Windows.
 func NewDefaultEditor(envs ...string) Editor {
 	if len(envs) == 0 {
 		envs = []string{"EDITOR"}
@@ -61,16 +61,16 @@ func NewDefaultEditor(envs ...string) Editor {
 	}
 }
 
+// defaultEnvShell returns the shell command that runs an EDITOR value
+// that needs shell parsing. Like git, it uses /bin/sh rather than $SHELL:
+// EDITOR values are written for sh, and the path is quoted for sh. On
+// Windows, $SHELL is often a Unix path (such as from Git Bash) that cannot
+// be run, so cmd is used.
 func defaultEnvShell() []string {
-	shell := os.Getenv("SHELL")
-	if len(shell) == 0 {
-		shell = platformize(defaultShell, windowsShell)
+	if runtime.GOOS == "windows" {
+		return []string{windowsShell, "/C"}
 	}
-	flag := "-c"
-	if shell == windowsShell {
-		flag = "/C"
-	}
-	return []string{shell, flag}
+	return []string{defaultShell, "-c"}
 }
 
 func defaultEnvEditor(envs []string) ([]string, bool) {
@@ -131,10 +131,13 @@ func shellQuote(path string, isCmd bool) string {
 // after it exits.
 //
 // While the editor runs, Launch traps SIGINT and SIGQUIT and does not act
-// on them: when they come from the terminal, the editor receives them too,
-// and decides what to do. SIGTERM and SIGHUP are forwarded to the editor.
-// Either way, Launch returns once the editor exits, so the caller's cleanup
-// runs. Signals that were ignored when the program started are not trapped.
+// on them, as git does: when they come from the terminal, the editor
+// receives them too, and decides what to do. A SIGINT or SIGQUIT sent only
+// to this process does not stop the editor. SIGTERM and SIGHUP are
+// forwarded to the editor, and Launch returns an error reporting the
+// signal, even if the editor exits successfully. Either way, Launch
+// returns once the editor exits, so the caller's cleanup runs. Signals
+// that were ignored when the program started are not trapped.
 //
 // If the editor fails, the returned error wraps the underlying error, such
 // as exec.ErrNotFound or an *exec.ExitError.
