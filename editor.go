@@ -17,6 +17,7 @@ limitations under the License.
 package shelleditor
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,8 +28,6 @@ import (
 	"strings"
 
 	"github.com/neilotoole/shelleditor/logging"
-
-	"github.com/neilotoole/shelleditor/pkg/k8s.io/kubectl/pkg/util/term"
 )
 
 const (
@@ -79,21 +78,22 @@ func defaultEnvShell() []string {
 func defaultEnvEditor(envs []string) ([]string, bool) {
 	var editor string
 	for _, env := range envs {
-		if len(env) > 0 {
-			editor = os.Getenv(env)
+		if env == "" {
+			continue
 		}
-		if len(editor) > 0 {
+		if editor = strings.TrimSpace(os.Getenv(env)); editor != "" {
 			break
 		}
 	}
-	if len(editor) == 0 {
+	if editor == "" {
 		editor = platformize(defaultEditor, windowsEditor)
 	}
-	if !strings.Contains(editor, " ") {
-		return []string{editor}, false
+	fields := strings.Fields(editor)
+	if len(fields) == 1 {
+		return fields, false
 	}
 	if !strings.ContainsAny(editor, "\"'\\") {
-		return strings.Split(editor, " "), false
+		return fields, false
 	}
 	// rather than parse the shell arguments ourselves, punt to the shell
 	shell := defaultEnvShell()
@@ -104,16 +104,42 @@ func (e Editor) args(path string) []string {
 	args := make([]string, len(e.Args))
 	copy(args, e.Args)
 	if e.Shell {
-		last := args[len(args)-1]
-		args[len(args)-1] = fmt.Sprintf("%s %q", last, path)
+		// The shell flag precedes the command string: "/C" for cmd.exe,
+		// "-c" for POSIX shells.
+		isCmd := len(args) >= 2 && strings.EqualFold(args[len(args)-2], "/C")
+		args[len(args)-1] += " " + shellQuote(path, isCmd)
 	} else {
 		args = append(args, path)
 	}
 	return args
 }
 
-// Launch opens the described or returns an error. The TTY will be protected, and
-// SIGQUIT, SIGTERM, and SIGINT will all be trapped.
+// shellQuote quotes path so that the shell passes it to the editor as a
+// single literal argument. For cmd.exe, which has no escape mechanism
+// inside double quotes, the path is double-quoted (Windows paths cannot
+// contain a double quote). For POSIX shells, the path is single-quoted,
+// and each single quote in it is replaced by:
+//
+//	'\''
+func shellQuote(path string, isCmd bool) string {
+	if isCmd {
+		return `"` + path + `"`
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+// Launch opens the file at path in the editor, and returns when the editor
+// exits. The terminal state is saved before the editor starts and restored
+// after it exits.
+//
+// While the editor runs, Launch traps SIGINT and SIGQUIT and does not act
+// on them: when they come from the terminal, the editor receives them too,
+// and decides what to do. SIGTERM and SIGHUP are forwarded to the editor.
+// Either way, Launch returns once the editor exits, so the caller's cleanup
+// runs. Signals that were ignored when the program started are not trapped.
+//
+// If the editor fails, the returned error wraps the underlying error, such
+// as exec.ErrNotFound or an *exec.ExitError.
 func (e Editor) Launch(path string) error {
 	if len(e.Args) == 0 {
 		return fmt.Errorf("no editor defined, can't open %s", path)
@@ -127,35 +153,37 @@ func (e Editor) Launch(path string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
-	// klog.V(5).Infof("Opening file with editor %v", args)
-	if err := (term.TTY{In: os.Stdin, TryDev: true}).Safe(cmd.Run); err != nil {
-		if err, ok := err.(*exec.Error); ok {
-			if err.Err == exec.ErrNotFound {
-				return fmt.Errorf("unable to launch the editor %q", strings.Join(e.Args, " "))
-			}
+	if err := runEditor(cmd); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("unable to launch the editor %q: %w", strings.Join(e.Args, " "), err)
 		}
-		return fmt.Errorf("there was a problem with the editor %q", strings.Join(e.Args, " "))
+		return fmt.Errorf("there was a problem with the editor %q: %w", strings.Join(e.Args, " "), err)
 	}
 	return nil
 }
 
-// LaunchTempFile reads the provided stream into a temporary file in the given directory
-// and file prefix, and then invokes Launch with the path of that file. It will return
-// the contents of the file after launch, any errors that occur, and the path of the
-// temporary file so the caller can clean it up as needed.
+// LaunchTempFile copies r into a new temporary file, named with the given
+// prefix and suffix, in the default directory for temporary files. It then
+// invokes Launch with the path of that file. It returns the contents of the
+// file after the editor exits, the path of the temporary file so the caller
+// can remove it, and any error. If the temporary file cannot be written,
+// LaunchTempFile removes it and returns an empty path.
 func (e Editor) LaunchTempFile(prefix, suffix string, r io.Reader) ([]byte, string, error) {
 	f, err := os.CreateTemp("", prefix+"*"+suffix)
 	if err != nil {
 		return nil, "", err
 	}
-	defer f.Close()
 	path := f.Name()
-	if _, err := io.Copy(f, r); err != nil {
-		os.Remove(path)
-		return nil, path, err
+	_, err = io.Copy(f, r)
+	// Close the file before Launch, so the editor can claim it. A close
+	// error can mean the content was not written.
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	// This file descriptor needs to close so the next process (Launch) can claim it.
-	f.Close()
+	if err != nil {
+		_ = os.Remove(path)
+		return nil, "", err
+	}
 	if err := e.Launch(path); err != nil {
 		return nil, path, err
 	}
