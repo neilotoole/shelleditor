@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
-## [v0.7.0] - Unreleased
+## [v0.7.0] - 2026-12-22
 
 This release adds `Notify` and `Stop`, which close a window in the `Running` check. It has no breaking changes.
 
