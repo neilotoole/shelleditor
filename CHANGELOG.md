@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
+## [v0.6.0] - 2026-12-21
+
+This release adds `Running`, for programs that handle `SIGINT` themselves. It has no breaking changes.
+
+### Added
+
+- `Running` reports whether `Launch` or `LaunchTempFile` is running an editor. A program that handles `SIGINT` itself, with `signal.Notify`, also receives the `SIGINT` from a Ctrl-C in the editor, since Go delivers a signal to every channel notified of it. While `Running` is true, the program's handler can leave `SIGINT` and `SIGQUIT` to the editor, as `Launch` does ([#2]).
+
 ## [v0.5.0] - 2026-12-21
 
 This release fixes several bugs in how `Launch` runs the editor, and handles signals so that the caller's cleanup runs. It includes breaking changes (☢️), mostly to errors and signal handling. The minimum Go version is still 1.21.
@@ -76,6 +84,7 @@ This release fixes several bugs in how `Launch` runs the editor, and handles sig
 Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `SetLogger`, adapted from `kubectl`'s editor package, with fewer dependencies. Requires Go 1.20.
 
 [#1]: https://github.com/neilotoole/shelleditor/pull/1
+[#2]: https://github.com/neilotoole/shelleditor/pull/2
 
 [v0.1.0]: https://github.com/neilotoole/shelleditor/releases/tag/v0.1.0
 [v0.2.0]: https://github.com/neilotoole/shelleditor/compare/v0.1.0...v0.2.0
@@ -85,3 +94,4 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 [v0.4.0]: https://github.com/neilotoole/shelleditor/compare/v0.3.2...v0.4.0
 [v0.4.1]: https://github.com/neilotoole/shelleditor/compare/v0.4.0...v0.4.1
 [v0.5.0]: https://github.com/neilotoole/shelleditor/compare/v0.4.1...v0.5.0
+[v0.6.0]: https://github.com/neilotoole/shelleditor/compare/v0.5.0...v0.6.0

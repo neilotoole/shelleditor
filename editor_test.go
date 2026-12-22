@@ -28,6 +28,20 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestRunning_FalseWhenNoEditorRuns(t *testing.T) {
+	if Running() {
+		t.Fatal("Running: got true, want false with no editor running")
+	}
+	ed := Editor{Args: []string{os.Args[0]}}
+	t.Setenv(echoArgsEnv, filepath.Join(t.TempDir(), "args"))
+	if err := ed.Launch("file.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if Running() {
+		t.Fatal("Running: got true after Launch returned, want false")
+	}
+}
+
 func TestNewDefaultEditor_SplitsOnRunsOfWhitespace(t *testing.T) {
 	t.Setenv("EDITOR", "code  --wait")
 
