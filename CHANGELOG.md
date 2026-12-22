@@ -7,7 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
-## [Unreleased]
+## [v0.6.0] - 2026-12-21
+
+This release adds `Running`, for programs that handle `SIGINT` themselves. It has no breaking changes.
 
 ### Added
 
@@ -92,4 +94,4 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 [v0.4.0]: https://github.com/neilotoole/shelleditor/compare/v0.3.2...v0.4.0
 [v0.4.1]: https://github.com/neilotoole/shelleditor/compare/v0.4.0...v0.4.1
 [v0.5.0]: https://github.com/neilotoole/shelleditor/compare/v0.4.1...v0.5.0
-[Unreleased]: https://github.com/neilotoole/shelleditor/compare/v0.5.0...HEAD
+[v0.6.0]: https://github.com/neilotoole/shelleditor/compare/v0.5.0...v0.6.0
