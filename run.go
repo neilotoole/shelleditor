@@ -7,10 +7,35 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/moby/term"
 )
+
+// running counts the editors that runEditor is running, in any goroutine.
+var running atomic.Int32
+
+// Running reports whether Launch or LaunchTempFile is running an editor,
+// in any goroutine.
+//
+// A program that handles SIGINT itself, with signal.Notify, receives the
+// SIGINT that a Ctrl-C in the editor sends to the terminal's foreground
+// process group: Go delivers a signal to every channel notified of it.
+// Launch leaves SIGINT and SIGQUIT to the editor, as git does, but it
+// can't stop the program's own handler from acting on them. While Running
+// is true, the program's handler should ignore SIGINT and SIGQUIT:
+//
+//	for sig := range sigCh {
+//		if shelleditor.Running() && sig == os.Interrupt {
+//			continue // A Ctrl-C in the editor: the editor decides.
+//		}
+//		cancel()
+//		return
+//	}
+func Running() bool {
+	return running.Load() > 0
+}
 
 // trappedSignals are the signals that runEditor handles while the editor
 // runs, instead of letting them terminate the process.
@@ -33,6 +58,11 @@ func runEditor(cmd *exec.Cmd) error {
 		return err
 	}
 	defer restore()
+
+	// Running is true from before the editor starts until after it exits,
+	// so a signal from the editor's terminal always finds it true.
+	running.Add(1)
+	defer running.Add(-1)
 
 	var sigs []os.Signal
 	for _, sig := range trappedSignals {

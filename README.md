@@ -36,6 +36,21 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
   returns an error reporting the signal, even if the editor exits
   successfully. Either way, `Launch` returns once the editor exits, so your
   cleanup code runs.
+- `Running` reports whether `Launch` is running an editor. If your program
+  handles `SIGINT` itself, with `signal.Notify`, its handler also gets the
+  `SIGINT` from a Ctrl-C in the editor: Go delivers a signal to every
+  channel notified of it. While `Running` is true, ignore `SIGINT` and
+  `SIGQUIT`, and leave them to the editor:
+
+  ```go
+  for sig := range sigCh {
+  	if shelleditor.Running() && sig == os.Interrupt {
+  		continue // A Ctrl-C in the editor: the editor decides.
+  	}
+  	cancel()
+  	return
+  }
+  ```
 - Errors returned by `Launch` wrap the underlying error, so you can use
   `errors.Is(err, exec.ErrNotFound)`, or `errors.As` with `*exec.ExitError`
   to get the editor's exit code.

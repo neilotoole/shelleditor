@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -136,6 +137,43 @@ func TestLaunch_SIGINTDoesNotAbortLaunch(t *testing.T) {
 		// SIGINT goes only to this process, not the editor, so the editor
 		// runs to completion and Launch reports success.
 		return launchAndSignal(syscall.SIGINT, "sleep 1")
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestRunning_CallerIgnoresSIGINTWhileEditorRuns(t *testing.T) {
+	out := runSignalHelper(t, "TestRunning_CallerIgnoresSIGINTWhileEditorRuns", func() error {
+		if Running() {
+			return errors.New("Running is true before Launch")
+		}
+		// The program's own handler, as in a program that cancels its
+		// work on Ctrl-C. Go delivers SIGINT to it as well as to Launch.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+		runningAtSignal := make(chan bool, 1)
+		go func() {
+			<-sigCh
+			runningAtSignal <- Running()
+		}()
+
+		if err := launchAndSignal(syscall.SIGINT, "sleep 1"); err != nil {
+			return fmt.Errorf("Launch: %w", err)
+		}
+		select {
+		case r := <-runningAtSignal:
+			if !r {
+				return errors.New("Running is false when the program's handler gets SIGINT")
+			}
+		case <-time.After(5 * time.Second):
+			return errors.New("the program's handler didn't get SIGINT")
+		}
+		if Running() {
+			return errors.New("Running is true after Launch returns")
+		}
+		return nil
 	})
 	if out != "" {
 		t.Fatal(out)
