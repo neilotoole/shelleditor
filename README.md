@@ -36,26 +36,26 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
   returns an error reporting the signal, even if the editor exits
   successfully. Either way, `Launch` returns once the editor exits, so your
   cleanup code runs.
-- If your program handles `SIGINT` itself, with `signal.Notify`, its
-  handler also gets the `SIGINT` that a Ctrl-C in the editor causes: Go
-  delivers a signal to every channel notified of it. `IsEditorSignal`
-  reports whether a signal your handler received is the editor's, so you
-  can leave it to the editor:
+- If your program handles `SIGINT` itself, use `shelleditor.Notify` in
+  place of `signal.Notify`. Go delivers a signal to every channel notified
+  of it, so with `signal.Notify`, your handler would also get the `SIGINT`
+  that a Ctrl-C in the editor causes, and might cancel your program while
+  the editor is open. `Notify` relays every signal except those:
 
   ```go
-  for sig := range sigCh {
-  	if shelleditor.IsEditorSignal(sig) {
-  		continue // A Ctrl-C in the editor: the editor decides.
-  	}
-  	cancel()
-  	return
-  }
+  sigCh := make(chan os.Signal, 1)
+  shelleditor.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+  go func() {
+      <-sigCh
+      cancel()
+  }()
   ```
 
-  It's right even when your handler gets to the signal after the editor
-  has exited, as it can when the Ctrl-C quits the editor. Call it once for
-  each signal your handler receives. `Running` reports whether `Launch` is
-  running an editor at all.
+  A `SIGINT` or `SIGQUIT` that arrives while an editor runs is the
+  editor's, even when your handler would only get to it after the editor
+  has exited, as it can when the Ctrl-C quits the editor. Other signals
+  are always relayed. `shelleditor.Stop` stops the relay, and `Running`
+  reports whether `Launch` is running an editor.
 - Errors returned by `Launch` wrap the underlying error, so you can use
   `errors.Is(err, exec.ErrNotFound)`, or `errors.As` with `*exec.ExitError`
   to get the editor's exit code.

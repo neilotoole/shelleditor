@@ -240,58 +240,200 @@ func runSignalHelper(t *testing.T, testName string, fn func() error) string {
 	return ""
 }
 
-func TestIsEditorSignal_CtrlCThatQuitsTheEditor(t *testing.T) {
-	out := runSignalHelper(t, "TestIsEditorSignal_CtrlCThatQuitsTheEditor", func() error {
-		// The program's own handler, which gets to the signal late: after
-		// the Ctrl-C has quit the editor and Launch has returned. By then
-		// Running is false, so it can't tell the Ctrl-C was the editor's.
-		sigCh := make(chan os.Signal, 4)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
+func TestNotify_CtrlCThatQuitsTheEditor(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_CtrlCThatQuitsTheEditor", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
 
 		// A Ctrl-C from the terminal goes to the whole foreground process
 		// group: this process and the editor, which quits on it.
-		_ = launchAndCtrlC("exec sleep 30")
+		err := launchAndCtrlC("exec sleep 30")
+		if err := wantKilledBy(err, syscall.SIGINT); err != nil {
+			return err
+		}
 		if Running() {
 			return errors.New("Running is true after Launch returns")
 		}
-		if err := recvSIGINT(sigCh, true); err != nil {
+		if err := wantNoSignal(c); err != nil {
 			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
 		}
 
-		// A Ctrl-C after the editor has exited is the program's.
+		// A Ctrl-C after the editor has exited is the program's, once.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
-		if err := recvSIGINT(sigCh, false); err != nil {
-			return fmt.Errorf("a Ctrl-C after the editor exited: %w", err)
+		if err := wantSignal(c, syscall.SIGINT); err != nil {
+			return err
 		}
-		return nil
+		return wantNoSignal(c)
 	})
 	if out != "" {
 		t.Fatal(out)
 	}
 }
 
-func TestIsEditorSignal_CtrlCWhileTheEditorRuns(t *testing.T) {
-	out := runSignalHelper(t, "TestIsEditorSignal_CtrlCWhileTheEditorRuns", func() error {
-		// The handler gets to the signal while the editor still runs.
-		sigCh := make(chan os.Signal, 4)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
-		inEditor := make(chan error, 1)
-		go func() { inEditor <- recvSIGINT(sigCh, true) }()
+func TestNotify_CtrlCWhileTheEditorRuns(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_CtrlCWhileTheEditorRuns", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
 
+		// SIGINT to this process only: the editor runs on and exits 0.
 		if err := launchAndSignal(syscall.SIGINT, "sleep 1"); err != nil {
 			return fmt.Errorf("Launch: %w", err)
 		}
-		if err := <-inEditor; err != nil {
-			return fmt.Errorf("a Ctrl-C while the editor runs: %w", err)
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("a Ctrl-C while the editor ran: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		return wantSignal(c, syscall.SIGINT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_ConcurrentLaunches(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_ConcurrentLaunches", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
+
+		// Two editors at once, and one Ctrl-C while both run.
+		dir, err := os.MkdirTemp("", "shelleditor-sig")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		errs := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			path := filepath.Join(dir, fmt.Sprintf("file%d.txt", i))
+			ed := Editor{Args: []string{"sh", "-c", `touch "$0.started"; sleep 1`}}
+			go func() { errs <- ed.Launch(path) }()
+		}
+		if err := waitForFiles(filepath.Join(dir, "file0.txt.started"), filepath.Join(dir, "file1.txt.started")); err != nil {
+			return err
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		for i := 0; i < 2; i++ {
+			if err := <-errs; err != nil {
+				return fmt.Errorf("Launch: %w", err)
+			}
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("a Ctrl-C while both editors ran: %w", err)
 		}
 
-		// That signal was the editor's, and is accounted for: the next
-		// one, after the editor has exited, is the program's.
+		// The next Ctrl-C is the program's, once.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
-		if err := recvSIGINT(sigCh, false); err != nil {
-			return fmt.Errorf("a Ctrl-C after the editor exited: %w", err)
+		if err := wantSignal(c, syscall.SIGINT); err != nil {
+			return err
+		}
+		return wantNoSignal(c)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_BackToBackLaunches(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_BackToBackLaunches", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
+
+		// A Ctrl-C quits the first editor, and a second runs at once.
+		if err := wantKilledBy(launchAndCtrlC("exec sleep 30"), syscall.SIGINT); err != nil {
+			return err
+		}
+		ed := Editor{Args: []string{"true"}}
+		if err := ed.Launch(filepath.Join(os.TempDir(), "shelleditor-unused.txt")); err != nil {
+			return fmt.Errorf("second Launch: %w", err)
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("the Ctrl-C that quit the first editor: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		return wantSignal(c, syscall.SIGINT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_CtrlCBeforeTheEditorIsRelayed(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_CtrlCBeforeTheEditorIsRelayed", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
+
+		// The Ctrl-C arrives just before Launch: it's the program's, even
+		// though the relay may get to it only once the editor runs.
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		ed := Editor{Args: []string{"sh", "-c", "sleep 0.2"}}
+		if err := ed.Launch(filepath.Join(os.TempDir(), "shelleditor-unused.txt")); err != nil {
+			return fmt.Errorf("Launch: %w", err)
+		}
+		return wantSignal(c, syscall.SIGINT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_SIGTERMIsRelayedWhileTheEditorRuns(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_SIGTERMIsRelayedWhileTheEditorRuns", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt, syscall.SIGTERM)
+		defer Stop(c)
+
+		// Launch forwards SIGTERM to the editor, and the program gets it too.
+		if err := wantKilledBy(launchAndSignal(syscall.SIGTERM, "exec sleep 30"), syscall.SIGTERM); err != nil {
+			return err
+		}
+		return wantSignal(c, syscall.SIGTERM)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_FailedLaunch(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_FailedLaunch", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+		defer Stop(c)
+
+		ed := Editor{Args: []string{"shelleditor-no-such-editor"}}
+		if err := ed.Launch(filepath.Join(os.TempDir(), "shelleditor-unused.txt")); !errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("Launch: got %v, want exec.ErrNotFound", err)
+		}
+		if Running() {
+			return errors.New("Running is true after a failed Launch")
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		return wantSignal(c, syscall.SIGINT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestStop(t *testing.T) {
+	out := runSignalHelper(t, "TestStop", func() error {
+		c1, c2 := make(chan os.Signal, 4), make(chan os.Signal, 4)
+		Notify(c1, syscall.SIGUSR1)
+		Notify(c2, syscall.SIGUSR1)
+		defer Stop(c2)
+		Stop(c1)
+
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		if err := wantSignal(c2, syscall.SIGUSR1); err != nil {
+			return err
+		}
+		if err := wantNoSignal(c1); err != nil {
+			return fmt.Errorf("a stopped channel: %w", err)
 		}
 		return nil
 	})
@@ -300,18 +442,67 @@ func TestIsEditorSignal_CtrlCWhileTheEditorRuns(t *testing.T) {
 	}
 }
 
-// recvSIGINT receives a signal from sigCh, and checks that IsEditorSignal
-// reports it as the editor's, or not, as want says.
-func recvSIGINT(sigCh <-chan os.Signal, want bool) error {
+// slowRelay makes the relay take 300ms over each signal, so that a test
+// fails if Launch doesn't wait for it: the relay would then judge a
+// signal by whether an editor runs when it gets to it, not when the signal
+// arrived.
+func slowRelay() {
+	testHookBeforeRelay = func() { time.Sleep(300 * time.Millisecond) }
+}
+
+// wantSignal checks that c receives sig within 5 seconds.
+func wantSignal(c <-chan os.Signal, sig os.Signal) error {
 	select {
-	case sig := <-sigCh:
-		if got := IsEditorSignal(sig); got != want {
-			return fmt.Errorf("IsEditorSignal(%v): got %v, want %v", sig, got, want)
+	case got := <-c:
+		if got != sig {
+			return fmt.Errorf("got %v, want %v", got, sig)
 		}
 		return nil
 	case <-time.After(5 * time.Second):
-		return errors.New("the handler didn't get SIGINT")
+		return fmt.Errorf("didn't get %v", sig)
 	}
+}
+
+// wantNoSignal checks that c receives nothing for a while: longer than
+// slowRelay's delay, so that a signal the relay gets to late, and relays
+// by mistake, still arrives in time to fail the test.
+func wantNoSignal(c <-chan os.Signal) error {
+	select {
+	case got := <-c:
+		return fmt.Errorf("got %v, want nothing", got)
+	case <-time.After(time.Second):
+		return nil
+	}
+}
+
+// wantKilledBy checks that err is from an editor that sig killed.
+func wantKilledBy(err error, sig syscall.Signal) error {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return fmt.Errorf("Launch: got err %v, want *exec.ExitError", err)
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != sig {
+		return fmt.Errorf("Launch: the editor didn't die from %v: %v", sig, err)
+	}
+	return nil
+}
+
+// waitForFiles waits up to 5 seconds for every one of paths to exist.
+func waitForFiles(paths ...string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for _, p := range paths {
+		for {
+			if _, err := os.Stat(p); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s didn't appear", p)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return nil
 }
 
 // launchAndCtrlC launches an editor that runs script, waits until it has
@@ -332,6 +523,8 @@ func launchAndCtrlC(script string) error {
 	// the editor wouldn't quit.
 	ed := Editor{Args: []string{"sh", "-c", `echo $$ > "$0.pid"; ` + script}}
 
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		for {
 			// echo writes the pid and newline in one write, so a line
@@ -344,7 +537,11 @@ func launchAndCtrlC(script string) error {
 					return
 				}
 			}
-			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}()
 

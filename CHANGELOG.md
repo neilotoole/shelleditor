@@ -9,15 +9,15 @@ Breaking changes are annotated with ☢️.
 
 ## [v0.7.0] - Unreleased
 
-This release adds `IsEditorSignal`, which closes a window in the `Running` check. It has no breaking changes.
+This release adds `Notify` and `Stop`, which close a window in the `Running` check. It has no breaking changes.
 
 ### Added
 
-- `IsEditorSignal` reports whether a `SIGINT` or `SIGQUIT` that a program's own handler received belongs to the editor. Unlike checking `Running`, it's right even when the handler gets to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`). Use it in place of `Running() && sig == os.Interrupt` ([#3], [#4]).
+- `Notify` and `Stop` are like `signal.Notify` and `signal.Stop`, for a program that handles signals itself: `Notify` relays signals to the program's channel, except a `SIGINT` or `SIGQUIT` that arrives while an editor runs, such as a Ctrl-C in the editor. Unlike checking `Running`, it gets this right even when the program's handler would only get to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`), and with several editors at once ([#3], [#4]).
 
 ### Fixed
 
-- `Running` now stays true until `Launch` has restored the terminal, and becomes true only once `Launch` is listening for signals ([#4]).
+- `Running` now stays true until `Launch` has restored the terminal ([#4]).
 
 ## [v0.6.0] - 2026-12-21
 
