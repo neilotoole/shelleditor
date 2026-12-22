@@ -13,7 +13,7 @@ This release adds `Notify` and `Stop`, which close a window in the `Running` che
 
 ### Added
 
-- `Notify` and `Stop` are like `signal.Notify` and `signal.Stop`, for a program that handles signals itself: `Notify` relays signals to the program's channel, except a `SIGINT` or `SIGQUIT` that arrives while an editor runs, such as a Ctrl-C in the editor. Unlike checking `Running`, it gets this right even when the program's handler would only get to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`), and with several editors at once ([#3], [#4]).
+- `Notify` and `Stop` are like `signal.Notify` and `signal.Stop`, for a program that handles signals itself: `Notify` relays signals to the program's channel, except a `SIGINT` or `SIGQUIT` that arrives while an editor runs, such as a Ctrl-C in the editor. Unlike checking `Running`, it gets this right even when the program's handler would only get to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`), and with several editors at once. Each channel has its own `os/signal` subscription, so `Stop` returns a signal to its default behavior once no channel wants it, as `signal.Stop` does ([#3], [#4]).
 
 ### Fixed
 

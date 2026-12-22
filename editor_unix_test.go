@@ -295,33 +295,51 @@ func TestNotify_CtrlCWhileTheEditorRuns(t *testing.T) {
 
 func TestNotify_ConcurrentLaunches(t *testing.T) {
 	out := runSignalHelper(t, "TestNotify_ConcurrentLaunches", func() error {
+		slowRelay()
 		c := make(chan os.Signal, 4)
 		Notify(c, os.Interrupt)
 		defer Stop(c)
 
-		// Two editors at once, and one Ctrl-C while both run.
+		// Two editors at once, each running until its release file
+		// appears.
 		dir, err := os.MkdirTemp("", "shelleditor-sig")
 		if err != nil {
 			return err
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		errs := make(chan error, 2)
-		for i := 0; i < 2; i++ {
+		errs := make([]chan error, 2)
+		for i := range errs {
+			errs[i] = make(chan error, 1)
 			path := filepath.Join(dir, fmt.Sprintf("file%d.txt", i))
-			ed := Editor{Args: []string{"sh", "-c", `touch "$0.started"; sleep 1`}}
-			go func() { errs <- ed.Launch(path) }()
+			ed := Editor{Args: []string{"sh", "-c",
+				`touch "$0.started"; while [ ! -e "$0.release" ]; do sleep 0.05; done`}}
+			go func(errCh chan error) { errCh <- ed.Launch(path) }(errs[i])
 		}
-		if err := waitForFiles(filepath.Join(dir, "file0.txt.started"), filepath.Join(dir, "file1.txt.started")); err != nil {
+		started := func(i int) string { return filepath.Join(dir, fmt.Sprintf("file%d.txt.started", i)) }
+		release := func(i int) error {
+			return os.WriteFile(filepath.Join(dir, fmt.Sprintf("file%d.txt.release", i)), nil, 0o600)
+		}
+		if err := waitForFiles(started(0), started(1)); err != nil {
 			return err
 		}
+
+		// A Ctrl-C while both run, then one while only the second runs.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
-		for i := 0; i < 2; i++ {
-			if err := <-errs; err != nil {
-				return fmt.Errorf("Launch: %w", err)
-			}
+		if err := release(0); err != nil {
+			return err
+		}
+		if err := <-errs[0]; err != nil {
+			return fmt.Errorf("first Launch: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		if err := release(1); err != nil {
+			return err
+		}
+		if err := <-errs[1]; err != nil {
+			return fmt.Errorf("second Launch: %w", err)
 		}
 		if err := wantNoSignal(c); err != nil {
-			return fmt.Errorf("a Ctrl-C while both editors ran: %w", err)
+			return fmt.Errorf("Ctrl-Cs while editors ran: %w", err)
 		}
 
 		// The next Ctrl-C is the program's, once.
@@ -338,6 +356,7 @@ func TestNotify_ConcurrentLaunches(t *testing.T) {
 
 func TestNotify_BackToBackLaunches(t *testing.T) {
 	out := runSignalHelper(t, "TestNotify_BackToBackLaunches", func() error {
+		slowRelay()
 		c := make(chan os.Signal, 4)
 		Notify(c, os.Interrupt)
 		defer Stop(c)
@@ -369,9 +388,19 @@ func TestNotify_CtrlCBeforeTheEditorIsRelayed(t *testing.T) {
 		defer Stop(c)
 
 		// The Ctrl-C arrives just before Launch: it's the program's, even
-		// though the relay may get to it only once the editor runs.
+		// though the relay may get to it only once the editor runs. kill
+		// can return before the runtime has the signal, so wait until it
+		// does, as it would for a Ctrl-C pressed any earlier.
+		seen := make(chan os.Signal, 1)
+		signal.Notify(seen, os.Interrupt)
+		defer signal.Stop(seen)
 		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
-		ed := Editor{Args: []string{"sh", "-c", "sleep 0.2"}}
+		if err := wantSignal(seen, syscall.SIGINT); err != nil {
+			return err
+		}
+		// The editor outlasts the slow relay's delay, so that only the
+		// flush before the editor starts can relay the signal in time.
+		ed := Editor{Args: []string{"sh", "-c", "sleep 1"}}
 		if err := ed.Launch(filepath.Join(os.TempDir(), "shelleditor-unused.txt")); err != nil {
 			return fmt.Errorf("Launch: %w", err)
 		}
@@ -420,6 +449,119 @@ func TestNotify_FailedLaunch(t *testing.T) {
 	}
 }
 
+func TestNotify_SIGQUITWhileTheEditorRuns(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_SIGQUITWhileTheEditorRuns", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, syscall.SIGQUIT)
+		defer Stop(c)
+
+		if err := launchAndSignal(syscall.SIGQUIT, "sleep 1"); err != nil {
+			return fmt.Errorf("Launch: %w", err)
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("a Ctrl-\\ while the editor ran: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGQUIT)
+		return wantSignal(c, syscall.SIGQUIT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_AllSignals(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_AllSignals", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c)
+		defer Stop(c)
+
+		// With every signal relayed, the editor's Ctrl-C is still dropped.
+		if err := wantKilledBy(launchAndCtrlC("exec sleep 30"), syscall.SIGINT); err != nil {
+			return err
+		}
+		if err := wantNoSignalExcept(c, syscall.SIGCHLD, syscall.SIGURG); err != nil {
+			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		return wantSignalExcept(c, syscall.SIGUSR1, syscall.SIGCHLD, syscall.SIGURG)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_AgainAddsSignalsOnce(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_AgainAddsSignalsOnce", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, syscall.SIGUSR1, nil)
+		Notify(c, syscall.SIGUSR1, syscall.SIGUSR2)
+		defer Stop(c)
+
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		if err := wantSignal(c, syscall.SIGUSR1); err != nil {
+			return err
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("SIGUSR1, notified twice: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR2)
+		return wantSignal(c, syscall.SIGUSR2)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_NilSignalDoesntSkipTheFlush(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_NilSignalDoesntSkipTheFlush", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, nil, os.Interrupt)
+		defer Stop(c)
+
+		if err := wantKilledBy(launchAndCtrlC("exec sleep 30"), syscall.SIGINT); err != nil {
+			return err
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+// TestStop_RestoresDefault checks that Stop, like signal.Stop, returns a
+// signal to its default behavior once no channel wants it, even while
+// another channel is notified of other signals: here SIGTERM kills the
+// child process.
+func TestStop_RestoresDefault(t *testing.T) {
+	const name = "TestStop_RestoresDefault"
+	if os.Getenv(helperEnv) == name {
+		keep, tmp := make(chan os.Signal, 1), make(chan os.Signal, 1)
+		Notify(keep, os.Interrupt)
+		Notify(tmp, syscall.SIGTERM)
+		Stop(tmp)
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(2 * time.Second)
+		fmt.Fprintln(os.Stderr, "still alive after SIGTERM")
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+name+"$")
+	cmd.Env = append(os.Environ(), helperEnv+"="+name)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err := wantKilledBy(err, syscall.SIGTERM); err != nil {
+		t.Fatalf("child: %v: %s", err, stderr.String())
+	}
+}
+
 func TestStop(t *testing.T) {
 	out := runSignalHelper(t, "TestStop", func() error {
 		c1, c2 := make(chan os.Signal, 4), make(chan os.Signal, 4)
@@ -442,12 +584,19 @@ func TestStop(t *testing.T) {
 	}
 }
 
-// slowRelay makes the relay take 300ms over each signal, so that a test
+// slowRelay makes the relay take 300ms over each SIGINT and SIGQUIT, so that a test
 // fails if Launch doesn't wait for it: the relay would then judge a
 // signal by whether an editor runs when it gets to it, not when the signal
 // arrived.
 func slowRelay() {
-	testHookBeforeRelay = func() { time.Sleep(300 * time.Millisecond) }
+	hook := func(sig os.Signal) {
+		// Only the signals judged by whether an editor runs: the runtime
+		// sends itself others, such as SIGURG, too often to slow down.
+		if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+	testHookBeforeRelay.Store(&hook)
 }
 
 // wantSignal checks that c receives sig within 5 seconds.
@@ -461,6 +610,50 @@ func wantSignal(c <-chan os.Signal, sig os.Signal) error {
 	case <-time.After(5 * time.Second):
 		return fmt.Errorf("didn't get %v", sig)
 	}
+}
+
+// wantSignalExcept is wantSignal, skipping any of ignore.
+func wantSignalExcept(c <-chan os.Signal, sig os.Signal, ignore ...os.Signal) error {
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case got := <-c:
+			if slicesContains(ignore, got) {
+				continue
+			}
+			if got != sig {
+				return fmt.Errorf("got %v, want %v", got, sig)
+			}
+			return nil
+		case <-deadline:
+			return fmt.Errorf("didn't get %v", sig)
+		}
+	}
+}
+
+// wantNoSignalExcept is wantNoSignal, skipping any of ignore.
+func wantNoSignalExcept(c <-chan os.Signal, ignore ...os.Signal) error {
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case got := <-c:
+			if slicesContains(ignore, got) {
+				continue
+			}
+			return fmt.Errorf("got %v, want nothing", got)
+		case <-deadline:
+			return nil
+		}
+	}
+}
+
+func slicesContains(sigs []os.Signal, sig os.Signal) bool {
+	for _, s := range sigs {
+		if s == sig {
+			return true
+		}
+	}
+	return false
 }
 
 // wantNoSignal checks that c receives nothing for a while: longer than
@@ -479,11 +672,11 @@ func wantNoSignal(c <-chan os.Signal) error {
 func wantKilledBy(err error, sig syscall.Signal) error {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
-		return fmt.Errorf("Launch: got err %v, want *exec.ExitError", err)
+		return fmt.Errorf("got err %v, want *exec.ExitError", err)
 	}
 	ws, ok := exitErr.Sys().(syscall.WaitStatus)
 	if !ok || !ws.Signaled() || ws.Signal() != sig {
-		return fmt.Errorf("Launch: the editor didn't die from %v: %v", sig, err)
+		return fmt.Errorf("the process didn't die from %v: %v", sig, err)
 	}
 	return nil
 }

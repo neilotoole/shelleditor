@@ -40,7 +40,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
   place of `signal.Notify`. Go delivers a signal to every channel notified
   of it, so with `signal.Notify`, your handler would also get the `SIGINT`
   that a Ctrl-C in the editor causes, and might cancel your program while
-  the editor is open. `Notify` relays every signal except those:
+  the editor is open. `Notify` relays the signals you ask for, except a
+  Ctrl-C meant for the editor:
 
   ```go
   sigCh := make(chan os.Signal, 1)
@@ -54,8 +55,9 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
   A `SIGINT` or `SIGQUIT` that arrives while an editor runs is the
   editor's, even when your handler would only get to it after the editor
   has exited, as it can when the Ctrl-C quits the editor. Other signals
-  are always relayed. `shelleditor.Stop` stops the relay, and `Running`
-  reports whether `Launch` is running an editor.
+  are always relayed. `shelleditor.Stop` stops the relay, and like
+  `signal.Stop`, returns a signal to its default behavior once no channel
+  wants it. `Running` reports whether `Launch` is running an editor.
 - Errors returned by `Launch` wrap the underlying error, so you can use
   `errors.Is(err, exec.ErrNotFound)`, or `errors.As` with `*exec.ExitError`
   to get the editor's exit code.

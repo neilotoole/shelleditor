@@ -48,6 +48,20 @@ func runEditor(cmd *exec.Cmd) error {
 		return err
 	}
 
+	// A Ctrl-C that arrived before the editor started is the program's:
+	// let Notify relay it before Running is true, and before runEditor
+	// listens for signals, so that a SIGTERM from before isn't forwarded
+	// to the editor. One that arrives while the editor runs is the
+	// editor's: let Notify drop it before Running is false, which happens
+	// last, after the terminal is restored.
+	relay.flush(false)
+	running.Add(1)
+	defer func() {
+		relay.flush(true)
+		running.Add(-1)
+	}()
+	defer restore()
+
 	var sigs []os.Signal
 	for _, sig := range trappedSignals {
 		if !signal.Ignored(sig) {
@@ -60,18 +74,6 @@ func runEditor(cmd *exec.Cmd) error {
 	if len(sigs) > 0 {
 		signal.Notify(sigCh, sigs...)
 	}
-
-	// A Ctrl-C that arrived before the editor started is the program's:
-	// let Notify relay it before Running is true. One that arrives while
-	// the editor runs is the editor's: let Notify drop it before Running is
-	// false, which happens last, after the terminal is restored.
-	relay.flush()
-	running.Add(1)
-	defer func() {
-		relay.flush()
-		running.Add(-1)
-	}()
-	defer restore()
 
 	if err = cmd.Start(); err != nil {
 		signal.Stop(sigCh)
