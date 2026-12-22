@@ -19,24 +19,10 @@ var running atomic.Int32
 // Running reports whether Launch or LaunchTempFile is running an editor,
 // in any goroutine.
 //
-// A program that handles SIGINT itself, with signal.Notify, also receives
-// the SIGINT that a Ctrl-C in the editor causes: Go delivers a signal to
-// every channel notified of it. Launch leaves SIGINT and SIGQUIT to the
-// editor, as git does, but it can't stop the program's own handler from
-// acting on them. While Running is true, the program's handler should
-// ignore SIGINT and SIGQUIT:
-//
-//	for sig := range sigCh {
-//		if shelleditor.Running() && sig == os.Interrupt {
-//			continue // A Ctrl-C in the editor: the editor decides.
-//		}
-//		cancel()
-//		return
-//	}
-//
-// Running is checked when the handler gets to the signal, not when the
-// signal arrived. A signal that arrives as the editor exits, such as a
-// Ctrl-C that quits it, can reach the handler after Running is false.
+// For a program's own signal handler, use Notify rather than checking
+// Running: Running is checked when the handler gets to a signal, not when
+// the signal arrived, so a Ctrl-C that quits the editor can reach the
+// handler after Running is false.
 func Running() bool {
 	return running.Load() > 0
 }
@@ -61,12 +47,20 @@ func runEditor(cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	defer restore()
 
-	// Running is true from before the editor starts until after it exits,
-	// so a handler that gets a signal while the editor runs finds it true.
-	running.Add(1)
-	defer running.Add(-1)
+	// A Ctrl-C that arrived before the editor started is the program's:
+	// let Notify relay it before Running is true. Doing that before
+	// runEditor listens for signals also keeps the barrier from handing
+	// sigCh a signal from before. One that arrives while the editor runs
+	// is the editor's: let Notify drop it before Running is false, which
+	// happens last, after the terminal is restored. Only after an editor
+	// that started is there a Ctrl-C to wait for.
+	relay.setRunning(1, false)
+	started := false
+	defer func() {
+		relay.setRunning(-1, started)
+	}()
+	defer restore()
 
 	var sigs []os.Signal
 	for _, sig := range trappedSignals {
@@ -74,9 +68,9 @@ func runEditor(cmd *exec.Cmd) error {
 			sigs = append(sigs, sig)
 		}
 	}
-	// The buffer holds a signal that arrives between the editor exiting
-	// and signal.Stop, so it is still reported.
-	sigCh := make(chan os.Signal, 1)
+	// The buffer holds signals that arrive between the editor exiting and
+	// signal.Stop, so they are still reported.
+	sigCh := make(chan os.Signal, 8)
 	if len(sigs) > 0 {
 		signal.Notify(sigCh, sigs...)
 	}
@@ -85,6 +79,7 @@ func runEditor(cmd *exec.Cmd) error {
 		signal.Stop(sigCh)
 		return err
 	}
+	started = true
 
 	// received is the first forwarded signal. Only the goroutine writes it
 	// until it exits.
@@ -113,12 +108,15 @@ func runEditor(cmd *exec.Cmd) error {
 	signal.Stop(sigCh)
 	close(done)
 	<-exited
-	select {
-	case sig := <-sigCh:
-		if isForwarded(sig) && received == nil {
-			received = sig
+	for drained := false; !drained; {
+		select {
+		case sig := <-sigCh:
+			if isForwarded(sig) && received == nil {
+				received = sig
+			}
+		default:
+			drained = true
 		}
-	default:
 	}
 
 	if received != nil {

@@ -7,6 +7,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
+## [v0.7.0] - 2026-12-22
+
+This release adds `Notify` and `Stop`, which close a window in the `Running` check. It has no breaking changes.
+
+### Added
+
+- `Notify` and `Stop` are like `signal.Notify` and `signal.Stop`, for a program that handles signals itself: `Notify` relays signals to the program's channel, except a `SIGINT` or `SIGQUIT` that arrives while an editor runs, such as a Ctrl-C in the editor. Unlike checking `Running`, it gets this right even when the program's handler would only get to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`), and with several editors at once. Each channel has its own `os/signal` subscription, so as with `signal.Stop`, Go stops catching a signal once no channel wants it. The filtering is best effort right as an editor starts or exits ([#3], [#4]).
+
+### Fixed
+
+- `Running` now stays true until `Launch` has restored the terminal ([#4]).
+
 ## [v0.6.0] - 2026-12-21
 
 This release adds `Running`, for programs that handle `SIGINT` themselves. It has no breaking changes.
@@ -85,6 +97,8 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 
 [#1]: https://github.com/neilotoole/shelleditor/pull/1
 [#2]: https://github.com/neilotoole/shelleditor/pull/2
+[#3]: https://github.com/neilotoole/shelleditor/issues/3
+[#4]: https://github.com/neilotoole/shelleditor/pull/4
 
 [v0.1.0]: https://github.com/neilotoole/shelleditor/releases/tag/v0.1.0
 [v0.2.0]: https://github.com/neilotoole/shelleditor/compare/v0.1.0...v0.2.0
@@ -95,3 +109,4 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 [v0.4.1]: https://github.com/neilotoole/shelleditor/compare/v0.4.0...v0.4.1
 [v0.5.0]: https://github.com/neilotoole/shelleditor/compare/v0.4.1...v0.5.0
 [v0.6.0]: https://github.com/neilotoole/shelleditor/compare/v0.5.0...v0.6.0
+[v0.7.0]: https://github.com/neilotoole/shelleditor/compare/v0.6.0...v0.7.0
