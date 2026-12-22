@@ -19,12 +19,12 @@ var running atomic.Int32
 // Running reports whether Launch or LaunchTempFile is running an editor,
 // in any goroutine.
 //
-// A program that handles SIGINT itself, with signal.Notify, receives the
-// SIGINT that a Ctrl-C in the editor sends to the terminal's foreground
-// process group: Go delivers a signal to every channel notified of it.
-// Launch leaves SIGINT and SIGQUIT to the editor, as git does, but it
-// can't stop the program's own handler from acting on them. While Running
-// is true, the program's handler should ignore SIGINT and SIGQUIT:
+// A program that handles SIGINT itself, with signal.Notify, also receives
+// the SIGINT that a Ctrl-C in the editor causes: Go delivers a signal to
+// every channel notified of it. Launch leaves SIGINT and SIGQUIT to the
+// editor, as git does, but it can't stop the program's own handler from
+// acting on them. While Running is true, the program's handler should
+// ignore SIGINT and SIGQUIT:
 //
 //	for sig := range sigCh {
 //		if shelleditor.Running() && sig == os.Interrupt {
@@ -33,6 +33,10 @@ var running atomic.Int32
 //		cancel()
 //		return
 //	}
+//
+// Running is checked when the handler gets to the signal, not when the
+// signal arrived. A signal that arrives as the editor exits, such as a
+// Ctrl-C that quits it, can reach the handler after Running is false.
 func Running() bool {
 	return running.Load() > 0
 }
@@ -60,7 +64,7 @@ func runEditor(cmd *exec.Cmd) error {
 	defer restore()
 
 	// Running is true from before the editor starts until after it exits,
-	// so a signal from the editor's terminal always finds it true.
+	// so a handler that gets a signal while the editor runs finds it true.
 	running.Add(1)
 	defer running.Add(-1)
 

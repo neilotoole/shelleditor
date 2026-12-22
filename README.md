@@ -38,7 +38,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
   cleanup code runs.
 - `Running` reports whether `Launch` is running an editor. If your program
   handles `SIGINT` itself, with `signal.Notify`, its handler also gets the
-  `SIGINT` from a Ctrl-C in the editor: Go delivers a signal to every
+  `SIGINT` that a Ctrl-C in the editor causes: Go delivers a signal to every
   channel notified of it. While `Running` is true, ignore `SIGINT` and
   `SIGQUIT`, and leave them to the editor:
 

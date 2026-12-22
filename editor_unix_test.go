@@ -143,8 +143,8 @@ func TestLaunch_SIGINTDoesNotAbortLaunch(t *testing.T) {
 	}
 }
 
-func TestRunning_CallerIgnoresSIGINTWhileEditorRuns(t *testing.T) {
-	out := runSignalHelper(t, "TestRunning_CallerIgnoresSIGINTWhileEditorRuns", func() error {
+func TestRunning_TrueWhenCallerGetsSIGINT(t *testing.T) {
+	out := runSignalHelper(t, "TestRunning_TrueWhenCallerGetsSIGINT", func() error {
 		if Running() {
 			return errors.New("Running is true before Launch")
 		}
