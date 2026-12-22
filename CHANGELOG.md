@@ -7,6 +7,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Breaking changes are annotated with ☢️.
 
+## [v0.7.0] - Unreleased
+
+This release adds `IsEditorSignal`, which closes a window in the `Running` check. It has no breaking changes.
+
+### Added
+
+- `IsEditorSignal` reports whether a `SIGINT` or `SIGQUIT` that a program's own handler received belongs to the editor. Unlike checking `Running`, it's right even when the handler gets to the signal after the editor has exited, as it can when a Ctrl-C quits the editor (for example `code --wait`). Use it in place of `Running() && sig == os.Interrupt` ([#3], [#4]).
+
+### Fixed
+
+- `Running` now stays true until `Launch` has restored the terminal, and becomes true only once `Launch` is listening for signals ([#4]).
+
 ## [v0.6.0] - 2026-12-21
 
 This release adds `Running`, for programs that handle `SIGINT` themselves. It has no breaking changes.
@@ -85,6 +97,8 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 
 [#1]: https://github.com/neilotoole/shelleditor/pull/1
 [#2]: https://github.com/neilotoole/shelleditor/pull/2
+[#3]: https://github.com/neilotoole/shelleditor/issues/3
+[#4]: https://github.com/neilotoole/shelleditor/pull/4
 
 [v0.1.0]: https://github.com/neilotoole/shelleditor/releases/tag/v0.1.0
 [v0.2.0]: https://github.com/neilotoole/shelleditor/compare/v0.1.0...v0.2.0
@@ -95,3 +109,4 @@ Initial release. `Editor`, `NewDefaultEditor`, `Launch`, `LaunchTempFile` and `S
 [v0.4.1]: https://github.com/neilotoole/shelleditor/compare/v0.4.0...v0.4.1
 [v0.5.0]: https://github.com/neilotoole/shelleditor/compare/v0.4.1...v0.5.0
 [v0.6.0]: https://github.com/neilotoole/shelleditor/compare/v0.5.0...v0.6.0
+[v0.7.0]: https://github.com/neilotoole/shelleditor/compare/v0.6.0...v0.7.0

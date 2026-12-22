@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -39,6 +40,89 @@ func TestRunning_FalseWhenNoEditorRuns(t *testing.T) {
 	}
 	if Running() {
 		t.Fatal("Running: got true after Launch returned, want false")
+	}
+}
+
+// resetInterrupts clears IsEditorSignal's counts, for tests that check
+// them directly, without running an editor.
+func resetInterrupts(t *testing.T) {
+	t.Helper()
+	interruptMu.Lock()
+	defer interruptMu.Unlock()
+	if running.Load() != 0 {
+		t.Fatal("an editor is running")
+	}
+	clear(interrupts)
+	clear(claimed)
+}
+
+func TestIsEditorSignal_CountsPerSignal(t *testing.T) {
+	resetInterrupts(t)
+	t.Cleanup(func() { resetInterrupts(t) })
+
+	if IsEditorSignal(syscall.SIGINT) {
+		t.Fatal("SIGINT: got true with no editor and nothing counted")
+	}
+
+	// A Ctrl-\ in the editor that the program doesn't listen for: it must
+	// not make the program's next Ctrl-C look like the editor's.
+	countInterrupt(syscall.SIGQUIT)
+	if IsEditorSignal(syscall.SIGINT) {
+		t.Fatal("SIGINT: got true after only a SIGQUIT was counted")
+	}
+
+	// Two Ctrl-Cs the editor got, that the handler reads after the editor
+	// has exited: both are the editor's, and the next is the program's.
+	countInterrupt(syscall.SIGINT)
+	countInterrupt(syscall.SIGINT)
+	for i := 0; i < 2; i++ {
+		if !IsEditorSignal(syscall.SIGINT) {
+			t.Fatalf("SIGINT %d: got false, want true for a counted signal", i+1)
+		}
+	}
+	if IsEditorSignal(syscall.SIGINT) {
+		t.Fatal("SIGINT: got true once the counted signals were claimed")
+	}
+
+	// Only SIGINT and SIGQUIT are ever the editor's.
+	countInterrupt(syscall.SIGTERM)
+	if IsEditorSignal(syscall.SIGTERM) {
+		t.Fatal("SIGTERM: got true, want false")
+	}
+}
+
+func TestIsEditorSignal_RunningAndItsEnds(t *testing.T) {
+	resetInterrupts(t)
+	t.Cleanup(func() { resetInterrupts(t) })
+
+	// The SIGQUIT nobody claimed is dropped when the next editor starts.
+	countInterrupt(syscall.SIGQUIT)
+	startRunning()
+	// While an editor runs, any SIGINT is the editor's, even before
+	// runEditor's goroutine has counted its own copy.
+	if !IsEditorSignal(syscall.SIGINT) {
+		stopRunning()
+		t.Fatal("SIGINT: got false while an editor runs")
+	}
+	countInterrupt(syscall.SIGINT) // runEditor's copy, counted late.
+	stopRunning()
+
+	if IsEditorSignal(syscall.SIGINT) {
+		t.Fatal("SIGINT: got true after the editor's one Ctrl-C was claimed")
+	}
+	if IsEditorSignal(syscall.SIGQUIT) {
+		t.Fatal("SIGQUIT: got true for a count left from before the editor started")
+	}
+
+	// A claim beyond the count, for a signal that arrived before runEditor
+	// was listening, is dropped when the editor stops, so it can't hide the
+	// editor's next counted Ctrl-C.
+	startRunning()
+	_ = IsEditorSignal(syscall.SIGINT)
+	stopRunning()
+	countInterrupt(syscall.SIGINT)
+	if !IsEditorSignal(syscall.SIGINT) {
+		t.Fatal("SIGINT: got false for a counted signal after an uncounted claim")
 	}
 }
 

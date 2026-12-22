@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -16,29 +17,109 @@ import (
 // running counts the editors that runEditor is running, in any goroutine.
 var running atomic.Int32
 
+// interruptMu guards interrupts and claimed, and the last decrement of
+// running, so that IsEditorSignal sees them change together.
+var interruptMu sync.Mutex
+
+// interrupts counts the SIGINT and SIGQUIT signals that runEditor has
+// received while running an editor, by signal; claimed counts those that
+// IsEditorSignal has reported as the editor's. Kept per signal, so that a
+// signal the program doesn't listen for can't use up another's count.
+var (
+	interrupts = map[os.Signal]uint64{}
+	claimed    = map[os.Signal]uint64{}
+)
+
 // Running reports whether Launch or LaunchTempFile is running an editor,
 // in any goroutine.
 //
-// A program that handles SIGINT itself, with signal.Notify, also receives
-// the SIGINT that a Ctrl-C in the editor causes: Go delivers a signal to
-// every channel notified of it. Launch leaves SIGINT and SIGQUIT to the
-// editor, as git does, but it can't stop the program's own handler from
-// acting on them. While Running is true, the program's handler should
-// ignore SIGINT and SIGQUIT:
+// To decide whether a SIGINT that the program's own handler received is
+// the editor's, use IsEditorSignal, not Running. Running is checked when
+// the handler gets to the signal, not when the signal arrived, so a Ctrl-C
+// that quits the editor can reach the handler after Running is false.
+func Running() bool {
+	return running.Load() > 0
+}
+
+// IsEditorSignal reports whether sig, received by the program's own signal
+// handler, belongs to an editor that Launch or LaunchTempFile runs: a
+// SIGINT or SIGQUIT that arrived while the editor ran, such as from a
+// Ctrl-C in the editor. The handler should then leave it to the editor:
 //
 //	for sig := range sigCh {
-//		if shelleditor.Running() && sig == os.Interrupt {
+//		if shelleditor.IsEditorSignal(sig) {
 //			continue // A Ctrl-C in the editor: the editor decides.
 //		}
 //		cancel()
 //		return
 //	}
 //
-// Running is checked when the handler gets to the signal, not when the
-// signal arrived. A signal that arrives as the editor exits, such as a
-// Ctrl-C that quits it, can reach the handler after Running is false.
-func Running() bool {
-	return running.Load() > 0
+// Unlike Running, IsEditorSignal is right even when the handler gets to
+// the signal after the editor has exited, as it can when the Ctrl-C quits
+// the editor: Launch counts each such signal it receives, and
+// IsEditorSignal reports one as the editor's for each that the handler
+// hasn't yet claimed.
+//
+// Call IsEditorSignal once for each signal the handler receives, from one
+// handler only, and notify the handler's channel before Launch runs, with
+// a buffer, so that it gets every signal Launch gets. It always returns
+// false for signals other than SIGINT and SIGQUIT.
+func IsEditorSignal(sig os.Signal) bool {
+	if !isInterrupt(sig) {
+		return false
+	}
+	interruptMu.Lock()
+	defer interruptMu.Unlock()
+	if running.Load() > 0 || interrupts[sig] > claimed[sig] {
+		claimed[sig]++
+		return true
+	}
+	return false
+}
+
+// isInterrupt reports whether sig is SIGINT or SIGQUIT, the signals that a
+// terminal sends to the editor as well as the program.
+func isInterrupt(sig os.Signal) bool {
+	return sig == syscall.SIGINT || sig == syscall.SIGQUIT
+}
+
+// countInterrupt records that runEditor received sig, if it's SIGINT or
+// SIGQUIT.
+func countInterrupt(sig os.Signal) {
+	if !isInterrupt(sig) {
+		return
+	}
+	interruptMu.Lock()
+	interrupts[sig]++
+	interruptMu.Unlock()
+}
+
+// startRunning marks an editor as running. When none was, it drops any
+// count left from earlier editors that no handler claimed, such as for a
+// signal the program doesn't listen for, so that it can't make a later
+// signal look like the editor's.
+func startRunning() {
+	interruptMu.Lock()
+	defer interruptMu.Unlock()
+	if running.Add(1) == 1 {
+		for sig, n := range interrupts {
+			claimed[sig] = n
+		}
+	}
+}
+
+// stopRunning marks an editor as no longer running. When it was the last,
+// it drops claims beyond the count, from signals the handler got while the
+// editor ran but Launch didn't, such as one that arrived just before
+// Launch started listening.
+func stopRunning() {
+	interruptMu.Lock()
+	defer interruptMu.Unlock()
+	if running.Add(-1) == 0 {
+		for sig, n := range claimed {
+			claimed[sig] = min(n, interrupts[sig])
+		}
+	}
 }
 
 // trappedSignals are the signals that runEditor handles while the editor
@@ -57,29 +138,33 @@ func isForwarded(sig os.Signal) bool {
 // state first and restores it afterward, and handles termination signals
 // as described by Editor.Launch.
 func runEditor(cmd *exec.Cmd) error {
-	restore, err := saveTerminalState()
-	if err != nil {
-		return err
-	}
-	defer restore()
-
-	// Running is true from before the editor starts until after it exits,
-	// so a handler that gets a signal while the editor runs finds it true.
-	running.Add(1)
-	defer running.Add(-1)
-
 	var sigs []os.Signal
 	for _, sig := range trappedSignals {
 		if !signal.Ignored(sig) {
 			sigs = append(sigs, sig)
 		}
 	}
-	// The buffer holds a signal that arrives between the editor exiting
-	// and signal.Stop, so it is still reported.
-	sigCh := make(chan os.Signal, 1)
+	// The buffer holds signals that arrive between the editor exiting and
+	// signal.Stop, so they are still reported and counted, and a few that
+	// arrive in a burst before the goroutine below reads them.
+	sigCh := make(chan os.Signal, 8)
 	if len(sigs) > 0 {
 		signal.Notify(sigCh, sigs...)
 	}
+
+	// Running is true from after runEditor starts listening for signals,
+	// so that every SIGINT a handler gets while Running is true is counted,
+	// until it has stopped listening, counted the last of them, and
+	// restored the terminal. Deferred first, stopRunning runs last.
+	startRunning()
+	defer stopRunning()
+
+	restore, err := saveTerminalState()
+	if err != nil {
+		signal.Stop(sigCh)
+		return err
+	}
+	defer restore()
 
 	if err = cmd.Start(); err != nil {
 		signal.Stop(sigCh)
@@ -99,6 +184,7 @@ func runEditor(cmd *exec.Cmd) error {
 				return
 			case sig := <-sigCh:
 				if !isForwarded(sig) {
+					countInterrupt(sig)
 					continue
 				}
 				if received == nil {
@@ -113,12 +199,17 @@ func runEditor(cmd *exec.Cmd) error {
 	signal.Stop(sigCh)
 	close(done)
 	<-exited
-	select {
-	case sig := <-sigCh:
-		if isForwarded(sig) && received == nil {
-			received = sig
+	for drained := false; !drained; {
+		select {
+		case sig := <-sigCh:
+			if !isForwarded(sig) {
+				countInterrupt(sig)
+			} else if received == nil {
+				received = sig
+			}
+		default:
+			drained = true
 		}
-	default:
 	}
 
 	if received != nil {

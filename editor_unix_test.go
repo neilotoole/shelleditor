@@ -239,3 +239,114 @@ func runSignalHelper(t *testing.T, testName string, fn func() error) string {
 	}
 	return ""
 }
+
+func TestIsEditorSignal_CtrlCThatQuitsTheEditor(t *testing.T) {
+	out := runSignalHelper(t, "TestIsEditorSignal_CtrlCThatQuitsTheEditor", func() error {
+		// The program's own handler, which gets to the signal late: after
+		// the Ctrl-C has quit the editor and Launch has returned. By then
+		// Running is false, so it can't tell the Ctrl-C was the editor's.
+		sigCh := make(chan os.Signal, 4)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		// A Ctrl-C from the terminal goes to the whole foreground process
+		// group: this process and the editor, which quits on it.
+		_ = launchAndCtrlC("exec sleep 30")
+		if Running() {
+			return errors.New("Running is true after Launch returns")
+		}
+		if err := recvSIGINT(sigCh, true); err != nil {
+			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
+		}
+
+		// A Ctrl-C after the editor has exited is the program's.
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		if err := recvSIGINT(sigCh, false); err != nil {
+			return fmt.Errorf("a Ctrl-C after the editor exited: %w", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestIsEditorSignal_CtrlCWhileTheEditorRuns(t *testing.T) {
+	out := runSignalHelper(t, "TestIsEditorSignal_CtrlCWhileTheEditorRuns", func() error {
+		// The handler gets to the signal while the editor still runs.
+		sigCh := make(chan os.Signal, 4)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+		inEditor := make(chan error, 1)
+		go func() { inEditor <- recvSIGINT(sigCh, true) }()
+
+		if err := launchAndSignal(syscall.SIGINT, "sleep 1"); err != nil {
+			return fmt.Errorf("Launch: %w", err)
+		}
+		if err := <-inEditor; err != nil {
+			return fmt.Errorf("a Ctrl-C while the editor runs: %w", err)
+		}
+
+		// That signal was the editor's, and is accounted for: the next
+		// one, after the editor has exited, is the program's.
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		if err := recvSIGINT(sigCh, false); err != nil {
+			return fmt.Errorf("a Ctrl-C after the editor exited: %w", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+// recvSIGINT receives a signal from sigCh, and checks that IsEditorSignal
+// reports it as the editor's, or not, as want says.
+func recvSIGINT(sigCh <-chan os.Signal, want bool) error {
+	select {
+	case sig := <-sigCh:
+		if got := IsEditorSignal(sig); got != want {
+			return fmt.Errorf("IsEditorSignal(%v): got %v, want %v", sig, got, want)
+		}
+		return nil
+	case <-time.After(5 * time.Second):
+		return errors.New("the handler didn't get SIGINT")
+	}
+}
+
+// launchAndCtrlC launches an editor that runs script, waits until it has
+// started, then sends SIGINT to this process and to the editor, as a
+// Ctrl-C in the terminal does. It returns Launch's error.
+func launchAndCtrlC(script string) error {
+	dir, err := os.MkdirTemp("", "shelleditor-sig")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "file.txt")
+	pidFile := path + ".pid"
+
+	// The editor writes its pid with the shell's own echo, then runs
+	// script; exec keeps the pid. No external command runs in between: a
+	// shell waiting for one ignores a SIGINT that the command survives, so
+	// the editor wouldn't quit.
+	ed := Editor{Args: []string{"sh", "-c", `echo $$ > "$0.pid"; ` + script}}
+
+	go func() {
+		for {
+			// echo writes the pid and newline in one write, so a line
+			// ending in a newline is the whole pid.
+			if b, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(b), "\n") {
+				var pid int
+				if _, err = fmt.Sscan(string(b), &pid); err == nil && pid > 0 {
+					_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+					_ = syscall.Kill(pid, syscall.SIGINT)
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	return ed.Launch(path)
+}
