@@ -472,7 +472,9 @@ func TestNotify_SIGQUITWhileTheEditorRuns(t *testing.T) {
 func TestNotify_AllSignals(t *testing.T) {
 	out := runSignalHelper(t, "TestNotify_AllSignals", func() error {
 		slowRelay()
-		c := make(chan os.Signal, 4)
+		// Room for the signals the test skips, such as the runtime's own
+		// SIGURG, so that a SIGINT relayed by mistake isn't dropped.
+		c := make(chan os.Signal, 64)
 		Notify(c)
 		defer Stop(c)
 
@@ -480,11 +482,11 @@ func TestNotify_AllSignals(t *testing.T) {
 		if err := wantKilledBy(launchAndCtrlC("exec sleep 30"), syscall.SIGINT); err != nil {
 			return err
 		}
-		if err := wantNoSignalExcept(c, syscall.SIGCHLD, syscall.SIGURG); err != nil {
+		if err := wantNoSignalExcept(c, syscall.SIGCHLD, syscall.SIGURG, syscall.SIGWINCH); err != nil {
 			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
 		}
 		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
-		return wantSignalExcept(c, syscall.SIGUSR1, syscall.SIGCHLD, syscall.SIGURG)
+		return wantSignalExcept(c, syscall.SIGUSR1, syscall.SIGCHLD, syscall.SIGURG, syscall.SIGWINCH)
 	})
 	if out != "" {
 		t.Fatal(out)
@@ -527,6 +529,123 @@ func TestNotify_NilSignalDoesntSkipTheFlush(t *testing.T) {
 			return fmt.Errorf("the Ctrl-C that quit the editor: %w", err)
 		}
 		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_CtrlBackslashThatQuitsTheEditor(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_CtrlBackslashThatQuitsTheEditor", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, syscall.SIGQUIT)
+		defer Stop(c)
+
+		// Only SIGQUIT is subscribed, so it's what the barrier uses.
+		if err := wantKilledBy(launchAndInterrupt(syscall.SIGQUIT, "exec sleep 30"), syscall.SIGQUIT); err != nil {
+			return err
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("the Ctrl-\\ that quit the editor: %w", err)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGQUIT)
+		return wantSignal(c, syscall.SIGQUIT)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_SIGINTIgnored(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_SIGINTIgnored", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt, syscall.SIGQUIT)
+		defer Stop(c)
+		// With SIGINT ignored, the barrier uses SIGQUIT.
+		signal.Ignore(os.Interrupt)
+
+		if err := wantKilledBy(launchAndInterrupt(syscall.SIGQUIT, "exec sleep 30"), syscall.SIGQUIT); err != nil {
+			return err
+		}
+		if err := wantNoSignal(c); err != nil {
+			return fmt.Errorf("the Ctrl-\\ that quit the editor: %w", err)
+		}
+		return nil
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestNotify_AgainAfterReset(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_AgainAfterReset", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, syscall.SIGUSR1)
+		defer Stop(c)
+		// signal.Reset stops the relay too; Notify again starts it again.
+		// If it didn't, SIGUSR1's default action would end this process.
+		signal.Reset(syscall.SIGUSR1)
+		Notify(c, syscall.SIGUSR1)
+
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		return wantSignal(c, syscall.SIGUSR1)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+// sliceSignal is an os.Signal whose type can't be compared or used as a
+// map key. os/signal ignores it.
+type sliceSignal []int
+
+func (sliceSignal) String() string { return "slice signal" }
+func (sliceSignal) Signal()        {}
+
+func TestNotify_UnsupportedSignalIsIgnored(t *testing.T) {
+	out := runSignalHelper(t, "TestNotify_UnsupportedSignalIsIgnored", func() error {
+		c := make(chan os.Signal, 4)
+		Notify(c, sliceSignal{1}, syscall.SIGUSR1)
+		defer Stop(c)
+
+		_ = syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		return wantSignal(c, syscall.SIGUSR1)
+	})
+	if out != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestStop_RelaysASignalAlreadyReceived(t *testing.T) {
+	out := runSignalHelper(t, "TestStop_RelaysASignalAlreadyReceived", func() error {
+		slowRelay()
+		c := make(chan os.Signal, 4)
+		Notify(c, os.Interrupt)
+
+		// Wait until the runtime has the signal, and the relay is busy
+		// with it, then Stop: like signal.Stop, Stop relays it before it
+		// returns, and nothing reaches c after that.
+		seen := make(chan os.Signal, 1)
+		signal.Notify(seen, os.Interrupt)
+		defer signal.Stop(seen)
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		if err := wantSignal(seen, syscall.SIGINT); err != nil {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+		Stop(c)
+		select {
+		case got := <-c:
+			if got != syscall.SIGINT {
+				return fmt.Errorf("got %v, want %v", got, syscall.SIGINT)
+			}
+		default:
+			return errors.New("Stop returned before relaying the signal it had")
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+		return wantNoSignal(c)
 	})
 	if out != "" {
 		t.Fatal(out)
@@ -698,10 +817,16 @@ func waitForFiles(paths ...string) error {
 	return nil
 }
 
-// launchAndCtrlC launches an editor that runs script, waits until it has
-// started, then sends SIGINT to this process and to the editor, as a
-// Ctrl-C in the terminal does. It returns Launch's error.
+// launchAndCtrlC is launchAndInterrupt with SIGINT, as from a Ctrl-C.
 func launchAndCtrlC(script string) error {
+	return launchAndInterrupt(syscall.SIGINT, script)
+}
+
+// launchAndInterrupt launches an editor that runs script, waits until it
+// has started, then sends sig to this process and to the editor, as the
+// terminal does for a Ctrl-C (SIGINT) or Ctrl-\\ (SIGQUIT). It returns
+// Launch's error.
+func launchAndInterrupt(sig syscall.Signal, script string) error {
 	dir, err := os.MkdirTemp("", "shelleditor-sig")
 	if err != nil {
 		return err
@@ -725,8 +850,8 @@ func launchAndCtrlC(script string) error {
 			if b, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(b), "\n") {
 				var pid int
 				if _, err = fmt.Sscan(string(b), &pid); err == nil && pid > 0 {
-					_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
-					_ = syscall.Kill(pid, syscall.SIGINT)
+					_ = syscall.Kill(os.Getpid(), sig)
+					_ = syscall.Kill(pid, sig)
 					return
 				}
 			}

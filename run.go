@@ -49,16 +49,16 @@ func runEditor(cmd *exec.Cmd) error {
 	}
 
 	// A Ctrl-C that arrived before the editor started is the program's:
-	// let Notify relay it before Running is true, and before runEditor
-	// listens for signals, so that a SIGTERM from before isn't forwarded
-	// to the editor. One that arrives while the editor runs is the
-	// editor's: let Notify drop it before Running is false, which happens
-	// last, after the terminal is restored.
-	relay.flush(false)
-	running.Add(1)
+	// let Notify relay it before Running is true. Doing that before
+	// runEditor listens for signals also keeps the barrier from handing
+	// sigCh a signal from before. One that arrives while the editor runs
+	// is the editor's: let Notify drop it before Running is false, which
+	// happens last, after the terminal is restored. Only after an editor
+	// that started is there a Ctrl-C to wait for.
+	relay.setRunning(1, false)
+	started := false
 	defer func() {
-		relay.flush(true)
-		running.Add(-1)
+		relay.setRunning(-1, started)
 	}()
 	defer restore()
 
@@ -79,6 +79,7 @@ func runEditor(cmd *exec.Cmd) error {
 		signal.Stop(sigCh)
 		return err
 	}
+	started = true
 
 	// received is the first forwarded signal. Only the goroutine writes it
 	// until it exits.

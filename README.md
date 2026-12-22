@@ -54,10 +54,13 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the changes in each release.
 
   A `SIGINT` or `SIGQUIT` that arrives while an editor runs is the
   editor's, even when your handler would only get to it after the editor
-  has exited, as it can when the Ctrl-C quits the editor. Other signals
-  are always relayed. `shelleditor.Stop` stops the relay, and like
-  `signal.Stop`, returns a signal to its default behavior once no channel
-  wants it. `Running` reports whether `Launch` is running an editor.
+  has exited, as it can when the Ctrl-C quits the editor. That's best
+  effort right as an editor starts or exits. Other signals are always
+  relayed. `shelleditor.Stop` stops the relay, and like `signal.Stop`, Go
+  stops catching a signal once no channel wants it. `Notify` works through
+  `os/signal`, so your own `signal.Ignore` or `signal.Reset` of a signal
+  also stops the relay of it. `Running` reports whether `Launch` is running
+  an editor.
 - Errors returned by `Launch` wrap the underlying error, so you can use
   `errors.Is(err, exec.ErrNotFound)`, or `errors.As` with `*exec.ExitError`
   to get the editor's exit code.

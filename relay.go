@@ -29,13 +29,21 @@ import (
 // relayed. Notify keeps that straight even when the Ctrl-C quits the
 // editor: Launch doesn't return until the signals that arrived while the
 // editor ran have been dropped, and doesn't start the editor until those
-// that arrived before have been relayed. A signal that arrives at the very
-// moment an editor starts or exits may be judged either way.
+// that arrived before have been relayed. That's best effort right at the
+// edges: a signal that arrives as an editor starts or exits, or that the
+// program's own thread is slow to handle on a heavily loaded system, may
+// be judged either way.
 //
 // As with signal.Notify, Notify doesn't block sending to c, so c should
 // have a buffer; it can be called more than once for the same c to add
 // signals; and it ignores signals that os/signal doesn't support. Stop
 // stops the relay to c.
+//
+// Notify works through os/signal, so the program's own calls affect it:
+// signal.Ignore or signal.Reset of a signal also stops Notify relaying
+// it, until Notify is called for it again; and a channel also passed to
+// signal.Notify gets the editor's signals from os/signal directly, while
+// signal.Stop doesn't stop Notify's relay to it.
 func Notify(c chan<- os.Signal, sig ...os.Signal) {
 	if c == nil {
 		panic("shelleditor: Notify using nil channel")
@@ -43,9 +51,10 @@ func Notify(c chan<- os.Signal, sig ...os.Signal) {
 	relay.notify(c, sig)
 }
 
-// Stop stops Notify relaying signals to c. When Stop returns, c receives
-// no more signals. As with signal.Stop, a signal that no channel is
-// notified of any more returns to its default behavior.
+// Stop stops Notify relaying signals to c. Like signal.Stop, it relays a
+// signal already received before it returns, and c receives no more
+// signals after that; and once no channel is notified of a signal, Go
+// stops catching it.
 func Stop(c chan<- os.Signal) {
 	relay.stop(c)
 }
@@ -58,8 +67,9 @@ type signalRelay struct {
 	// subs maps each channel passed to Notify to its subscription.
 	subs map[chan<- os.Signal]*subscription
 
-	// mu guards subs. flush holds it throughout, so that subscriptions
-	// don't change while it waits for them.
+	// mu guards subs. setRunning holds it throughout, so that
+	// subscriptions don't change while it waits for them, or before
+	// Running changes.
 	mu sync.Mutex
 }
 
@@ -74,9 +84,6 @@ type subscription struct {
 	// in receives the signals c was notified of, from signal.Notify.
 	in chan os.Signal
 
-	// sigs are the signals c was notified of, unless all is true.
-	sigs map[os.Signal]struct{}
-
 	// flushes asks run to relay or drop the signals already in in, then
 	// close the channel sent.
 	flushes chan chan struct{}
@@ -88,20 +95,30 @@ type subscription struct {
 	// stopped, c receives nothing more.
 	mu sync.Mutex
 
-	all     bool
-	stopped bool
+	// wantINT and wantQUIT record whether c was notified of SIGINT and
+	// SIGQUIT, the signals judged by whether an editor runs. os/signal
+	// keeps track of the rest.
+	wantINT  bool
+	wantQUIT bool
+	stopped  bool
 }
 
-// notify adds sigs to c's subscription, making one if need be.
+// notify adds sigs to c's subscription, making one if need be. It passes
+// every signal on to signal.Notify, which ignores nil, duplicate and
+// unsupported signals, and re-enables one the program has reset.
 func (r *signalRelay) notify(c chan<- os.Signal, sigs []os.Signal) {
+	if len(sigs) > 0 && allNil(sigs) {
+		return // As with signal.Notify, no signals to relay.
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.subs[c]
 	if s == nil {
+		// in's buffer is at least c's, so that the relay doesn't drop a
+		// signal that c has room for.
 		s = &subscription{
 			c:       c,
-			in:      make(chan os.Signal, 8),
-			sigs:    map[os.Signal]struct{}{},
+			in:      make(chan os.Signal, max(cap(c), 8)),
 			flushes: make(chan chan struct{}),
 			quit:    make(chan struct{}),
 		}
@@ -109,25 +126,35 @@ func (r *signalRelay) notify(c chan<- os.Signal, sigs []os.Signal) {
 		go s.run()
 	}
 	if len(sigs) == 0 {
-		s.all = true
+		s.wantINT, s.wantQUIT = true, true
 		signal.Notify(s.in)
 		return
 	}
-	var added []os.Signal
 	for _, sig := range sigs {
-		if _, ok := s.sigs[sig]; ok || sig == nil {
-			continue
+		// Comparing with a signal of another type is false, even for an
+		// os.Signal whose own type can't be compared.
+		switch sig {
+		case syscall.SIGINT:
+			s.wantINT = true
+		case syscall.SIGQUIT:
+			s.wantQUIT = true
 		}
-		s.sigs[sig] = struct{}{}
-		added = append(added, sig)
 	}
-	if len(added) > 0 {
-		signal.Notify(s.in, added...)
-	}
+	signal.Notify(s.in, sigs...)
 }
 
-// stop ends c's subscription. A signal still waiting in it is dropped, so
-// it can't reach a channel notified later.
+// allNil reports whether every one of sigs is nil.
+func allNil(sigs []os.Signal) bool {
+	for _, sig := range sigs {
+		if sig != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// stop ends c's subscription. As signal.Stop does, it first relays the
+// signals already received, then makes sure nothing more reaches c.
 func (r *signalRelay) stop(c chan<- os.Signal) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -136,66 +163,83 @@ func (r *signalRelay) stop(c chan<- os.Signal) {
 		return
 	}
 	delete(r.subs, c)
-	signal.Stop(s.in)
+	signal.Stop(s.in) // Waits until os/signal is done delivering to in.
+	s.flush()
 	s.mu.Lock()
 	s.stopped = true
 	s.mu.Unlock()
 	close(s.quit)
 }
 
-// flush returns once the signals that the Go runtime has received so far
-// have been relayed or dropped. runEditor calls it before Running changes,
-// so that a signal is judged by whether an editor ran when it arrived, not
-// when the relay got to it. Only SIGINT and SIGQUIT are judged that way,
-// so if no channel wants either, there's nothing to do.
+// setRunning adds delta to the count of editors that Running reports,
+// once the signals the Go runtime has received so far have been relayed or
+// dropped. runEditor calls it as an editor starts and exits, so that a
+// signal is judged by whether an editor ran when it arrived, not when the
+// relay got to it. It holds r.mu throughout, so that a channel notified
+// meanwhile can't get a signal judged by the wrong side of the change.
+// Only SIGINT and SIGQUIT are judged that way, so if no channel wants
+// either, there's nothing to relay first.
 //
 // The barrier below covers only signals the runtime has received, not
 // one the OS has sent but no thread has handled yet. A Ctrl-C reaches the
 // editor and the program at once, and the editor can exit, and Launch get
-// here, before the program's thread handles it. With settle, flush first
-// pauses briefly to let it arrive; runEditor asks for that after the
-// editor exits.
-func (r *signalRelay) flush(settle bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var barrierSig os.Signal
-	for _, s := range r.subs {
-		if s.wants(syscall.SIGINT) {
-			barrierSig = syscall.SIGINT
-			break
-		}
-		if s.wants(syscall.SIGQUIT) {
-			barrierSig = syscall.SIGQUIT
-			break
-		}
-	}
-	if barrierSig == nil || signal.Ignored(barrierSig) {
-		return
-	}
-	if settle {
+// here, before the program's thread handles it. With settle, setRunning
+// first pauses briefly to let it arrive; runEditor asks for that after an
+// editor it started exits.
+func (r *signalRelay) setRunning(delta int32, settle bool) {
+	if settle && r.barrierSignal() != nil {
 		time.Sleep(settleDelay)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	defer running.Add(delta)
 
+	sig := r.barrierSignalLocked()
+	if sig == nil {
+		return
+	}
 	// signal.Stop waits until os/signal has delivered every signal the
-	// runtime has received, to every channel, the subscriptions' included.
-	// A subscription holds barrierSig, and r.mu keeps it from being
-	// stopped meanwhile, so notifying another channel of it doesn't change
-	// how it's handled.
+	// runtime has received, to every channel, the subscriptions' included,
+	// whichever signal the barrier names. A subscription holds sig, and
+	// r.mu keeps it from being stopped meanwhile, so notifying another
+	// channel of it doesn't change how it's handled.
 	barrier := make(chan os.Signal, 1)
-	signal.Notify(barrier, barrierSig)
+	signal.Notify(barrier, sig)
 	signal.Stop(barrier)
 
 	for _, s := range r.subs {
-		done := make(chan struct{})
-		s.flushes <- done
-		<-done
+		s.flush()
 	}
 }
 
-// wants reports whether s relays sig.
-func (s *subscription) wants(sig os.Signal) bool {
-	_, ok := s.sigs[sig]
-	return s.all || ok
+// barrierSignal returns barrierSignalLocked's signal, taking r.mu.
+func (r *signalRelay) barrierSignal() os.Signal {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.barrierSignalLocked()
+}
+
+// barrierSignalLocked returns SIGINT or SIGQUIT, whichever a subscription
+// wants and the program doesn't ignore, or nil if neither. r.mu is held.
+func (r *signalRelay) barrierSignalLocked() os.Signal {
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGQUIT} {
+		if signal.Ignored(sig) {
+			continue
+		}
+		for _, s := range r.subs {
+			if (sig == syscall.SIGINT && s.wantINT) || (sig == syscall.SIGQUIT && s.wantQUIT) {
+				return sig
+			}
+		}
+	}
+	return nil
+}
+
+// flush has run relay or drop the signals already in in, and waits for it.
+func (s *subscription) flush() {
+	done := make(chan struct{})
+	s.flushes <- done
+	<-done
 }
 
 // run relays signals from in until Stop, and handles flushes. A flush
@@ -217,7 +261,7 @@ func (s *subscription) run() {
 	}
 }
 
-// settleDelay is how long flush pauses, with settle, for signals the OS
+// settleDelay is how long setRunning pauses, with settle, for signals the OS
 // has sent to arrive. It's far longer than a thread takes to be scheduled
 // to handle a signal, and too short for a person to notice.
 const settleDelay = 25 * time.Millisecond
